@@ -1,7 +1,7 @@
 {
   "name": "sqlboot",
   "version": "1.0.7",
-  "description": "Cross-platform npm CLI for Oracle SQL*Plus, Docker Oracle XE, rlwrap, and the sqlboot command.",
+  "description": "Cross-platform npm CLI for Oracle SQL*Plus, Docker Oracle Free/XE, rlwrap, and the sqlboot command.",
   "author": {
     "name": "SQLBoot contributors",
     "url": "https://github.com/InsightLabsIO/sqlboot"
@@ -38,7 +38,11 @@
   "scripts": {
     "build": "tsup",
     "build:watch": "tsup --watch",
-    "check": "npm run build && bash -n sqlboot && npm run test",
+    "check": "npm run lint && npm run format:check && npm run build && bash -n sqlboot && npm run test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
     "prepack": "npm run build",
     "test": "vitest run",
     "pack:dry": "npm pack --dry-run"
@@ -47,6 +51,7 @@
     "oracle",
     "sqlplus",
     "docker",
+    "oracle-free",
     "oracle-xe",
     "cli",
     "installer",
@@ -61,10 +66,15 @@
     "win32"
   ],
   "devDependencies": {
-    "@types/node": "^25.6.0",
-    "terser": "^5.46.1",
-    "tsup": "^8.5.1",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.11",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "prettier": "^3.10.1",
+    "terser": "^5.51.4",
+    "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.4"
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
   }
 }

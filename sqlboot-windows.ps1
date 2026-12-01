@@ -16,6 +16,7 @@ $SqlbootEnvNames = @(
   'SQLBOOT_ORACLE_CONTAINER',
   'SQLBOOT_ORACLE_PORT',
   'SQLBOOT_ORACLE_SERVICE',
+  'SQLBOOT_ORACLE_SHM_SIZE',
   'SQLBOOT_IC_BASIC_URL',
   'SQLBOOT_IC_SQLPLUS_URL',
   'SQLBOOT_READY_TIMEOUT_SECONDS',
@@ -185,7 +186,7 @@ if (-not `$member) {
   Add-LocalGroupMember -Group 'docker-users' -Member `$identity -ErrorAction Stop
 }
 "@
-  throw "Docker Desktop access was updated for $identity. Sign out of Windows or restart, then rerun sqlboot init."
+  throw "Docker Desktop access was updated for $identity. Sign out of Windows or restart, then rerun sqlboot $CommandName."
 }
 
 function Remove-CurrentUserFromDockerUsers {
@@ -213,54 +214,14 @@ Restart-Service LxssManager -Force
 '@
 }
 
-function Set-DockerDefaultWslIntegration {
-  param([string]$Distro)
+function Write-Utf8NoBomFile {
+  param(
+    [string]$Path,
+    [string]$Content
+  )
 
-  $settingsPath = Join-Path $env:APPDATA 'Docker\settings-store.json'
-  if (-not (Test-Path $settingsPath)) {
-    return
-  }
-
-  try {
-    $settings = Get-Content $settingsPath -Raw | ConvertFrom-Json
-    $changed = $false
-
-    if ($settings.PSObject.Properties.Name -contains 'EnableIntegrationWithDefaultWslDistro') {
-      if ($settings.EnableIntegrationWithDefaultWslDistro -ne $true) {
-        $settings.EnableIntegrationWithDefaultWslDistro = $true
-        $changed = $true
-      }
-    } else {
-      $settings | Add-Member -NotePropertyName 'EnableIntegrationWithDefaultWslDistro' -NotePropertyValue $true
-      $changed = $true
-    }
-
-    if ($Distro) {
-      if ($settings.PSObject.Properties.Name -contains 'IntegratedWslDistros') {
-        $distros = @($settings.IntegratedWslDistros)
-        if ($distros -notcontains $Distro) {
-          $settings.IntegratedWslDistros = @($distros + $Distro)
-          $changed = $true
-        }
-      } else {
-        $settings | Add-Member -NotePropertyName 'IntegratedWslDistros' -NotePropertyValue @($Distro)
-        $changed = $true
-      }
-    }
-
-    if ($changed) {
-      $settings | ConvertTo-Json -Depth 20 | Set-Content -Path $settingsPath -Encoding UTF8
-      Write-Ok 'Docker Desktop default WSL integration setting is enabled'
-    }
-  } catch {
-    Write-Info "Could not update Docker Desktop settings automatically: $($_.Exception.Message)"
-  }
-}
-
-function Disable-DockerDesktopWslIntegration {
-  param([string]$Distro)
-
-  Clear-DockerSqlbootIntegration -Distro $Distro
+  # Avoid UTF-8 BOM from Windows PowerShell Set-Content -Encoding UTF8 so Docker JSON parsing never breaks.
+  [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
 function Clear-DockerSqlbootIntegration {
@@ -276,18 +237,22 @@ function Clear-DockerSqlbootIntegration {
     $changed = $false
 
     if ($Distro -and $settings.PSObject.Properties.Name -contains 'IntegratedWslDistros') {
-      $distros = @($settings.IntegratedWslDistros) | Where-Object { $_ -ne $Distro }
-      $settings.IntegratedWslDistros = @($distros)
-      $changed = $true
+      $currentDistros = @($settings.IntegratedWslDistros)
+      if ($currentDistros -contains $Distro) {
+        $settings.IntegratedWslDistros = @($currentDistros | Where-Object { $_ -ne $Distro })
+        $changed = $true
+      }
     }
 
     if ($settings.PSObject.Properties.Name -contains 'EnableIntegrationWithDefaultWslDistro') {
-      $settings.EnableIntegrationWithDefaultWslDistro = $false
-      $changed = $true
+      if ($settings.EnableIntegrationWithDefaultWslDistro -ne $false) {
+        $settings.EnableIntegrationWithDefaultWslDistro = $false
+        $changed = $true
+      }
     }
 
     if ($changed) {
-      $settings | ConvertTo-Json -Depth 20 | Set-Content -Path $settingsPath -Encoding UTF8
+      Write-Utf8NoBomFile -Path $settingsPath -Content ($settings | ConvertTo-Json -Depth 20)
       Write-Ok 'Removed sqlboot Docker Desktop WSL integration settings'
     }
   } catch {
@@ -520,7 +485,9 @@ function Ensure-WslUbuntu {
 
   Assert-WslHostReady
 
-  Invoke-WslFirstRun -DistroName 'Ubuntu'
+  $distro = Get-SqlbootDistro
+  $firstRunTarget = if ($distro) { $distro } else { 'Ubuntu' }
+  Invoke-WslFirstRun -DistroName $firstRunTarget
 
   $distro = Get-SqlbootDistro
   if (-not $distro) {
@@ -539,7 +506,7 @@ function Try-EnableDockerWslIntegration {
   param([string]$Distro)
 
   Write-Info "Preparing Docker access inside WSL distro $Distro"
-  Disable-DockerDesktopWslIntegration -Distro $Distro
+  Clear-DockerSqlbootIntegration -Distro $Distro
 
   Assert-WslDistroReachable -Distro $Distro
 
@@ -584,10 +551,10 @@ docker info >/dev/null 2>&1
     return $true
   }
 
-  $script:LastWslCommandError = 'Docker proxy setup failed inside WSL.'
-  if ($script:LastWslCommandError) {
-    Write-Info $script:LastWslCommandError
+  if (-not $script:LastWslCommandError) {
+    $script:LastWslCommandError = 'Docker proxy setup failed inside WSL.'
   }
+  Write-Info $script:LastWslCommandError
   return $false
 }
 
@@ -722,6 +689,11 @@ function Invoke-WslRootScript {
       -RedirectStandardOutput $stdoutPath `
       -RedirectStandardError $stderrPath
 
+    $stderrText = ((Get-Content $stderrPath -ErrorAction SilentlyContinue) -join "`n").Trim()
+    if ([int]$process.ExitCode -ne 0 -and $stderrText) {
+      $script:LastWslCommandError = $stderrText
+    }
+
     if (-not $Quiet) {
       $stdout = Get-Content $stdoutPath -ErrorAction SilentlyContinue
       $stderr = Get-Content $stderrPath -ErrorAction SilentlyContinue
@@ -745,7 +717,8 @@ function Invoke-WslRootScript {
 function Ensure-SqlplusRuntimeDepsInWsl {
   param([string]$Distro)
 
-  if ($CommandName -notin @('init', 'start', 'doctor')) {
+  # init handles apt update and libaio installation inside the Linux installer itself.
+  if ($CommandName -notin @('start', 'doctor')) {
     return
   }
 
@@ -754,7 +727,9 @@ function Ensure-SqlplusRuntimeDepsInWsl {
   $checkScript = @'
 spath="$(find /home/*/oracle/instantclient /root/oracle/instantclient -maxdepth 2 -type f -name sqlplus 2>/dev/null | sort | tail -n 1 || true)"
 if [ -n "$spath" ]; then
-  if LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null | grep -Fq "libaio.so.1 => not found"; then
+  ldd_out="$(LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null || true)"
+  [ -n "$ldd_out" ] || exit 1
+  if printf '%s\n' "$ldd_out" | grep -Fq "libaio.so.1 => not found"; then
     exit 1
   fi
   exit 0
@@ -769,7 +744,8 @@ ldconfig -p 2>/dev/null | grep -Fq libaio.so.1
 
   Write-Info 'Installing SQL*Plus runtime dependency libaio in WSL'
   $repairScript = @'
-if command -v apt-get >/dev/null 2>&1; then
+candidate="$(find /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu /lib -maxdepth 2 -type f \( -name 'libaio.so.1*' -o -name 'libaio.so.*' \) -print 2>/dev/null | sort | head -n 1 || true)"
+if [ -z "$candidate" ] && command -v apt-get >/dev/null 2>&1; then
   apt-get update
   installed=0
   for package_name in libaio1t64 libaio1 libaio-dev; do
@@ -823,16 +799,17 @@ fi
 spath="$(find /home/*/oracle/instantclient /root/oracle/instantclient -maxdepth 2 -type f -name sqlplus 2>/dev/null | sort | tail -n 1 || true)"
 needs_link=0
 if [ -n "$spath" ]; then
-  if LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null | grep -Fq "libaio.so.1 => not found"; then
+  ldd_out="$(LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null || true)"
+  if [ -z "$ldd_out" ] || printf '%s\n' "$ldd_out" | grep -Fq "libaio.so.1 => not found"; then
     needs_link=1
   fi
 elif ! ldconfig -p 2>/dev/null | grep -Fq libaio.so.1; then
   needs_link=1
 fi
 
-  if [ "$needs_link" = "1" ]; then
+if [ "$needs_link" = "1" ]; then
   echo "sqlboot: looking for libaio runtime files" >&2
-  candidate="$(find /usr/lib /lib -type f \( -name 'libaio.so.1*' -o -name 'libaio.so.*' \) -print 2>/dev/null | sort | head -n 1 || true)"
+  candidate="$(find /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu /lib -maxdepth 2 -type f \( -name 'libaio.so.1*' -o -name 'libaio.so.*' \) -print 2>/dev/null | sort | head -n 1 || true)"
   if [ -z "$candidate" ] && command -v apt-get >/dev/null 2>&1; then
     arch="$(dpkg --print-architecture 2>/dev/null || true)"
     if [ "$arch" = "amd64" ]; then
@@ -885,7 +862,8 @@ fi
 fi
 
 if [ -n "$spath" ]; then
-  if LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null | grep -Fq "libaio.so.1 => not found"; then
+  ldd_out="$(LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null || true)"
+  if [ -z "$ldd_out" ] || printf '%s\n' "$ldd_out" | grep -Fq "libaio.so.1 => not found"; then
     echo "sqlboot: libaio.so.1 is still missing for $spath" >&2
     echo "sqlboot: installed libaio packages:" >&2
     dpkg -l | grep -E 'libaio|libc6' >&2 || true
@@ -911,12 +889,7 @@ fi
   Write-Ok 'SQL*Plus runtime dependencies are ready'
 }
 
-function Invoke-SqlbootInWsl {
-  param(
-    [string]$Distro,
-    [string]$WslInstallerPath
-  )
-
+function Get-SqlbootWslEnvArgs {
   $envArgs = @()
   foreach ($name in $SqlbootEnvNames) {
     $value = [Environment]::GetEnvironmentVariable($name)
@@ -924,7 +897,16 @@ function Invoke-SqlbootInWsl {
       $envArgs += "$name=$value"
     }
   }
+  return $envArgs
+}
 
+function Invoke-SqlbootInWsl {
+  param(
+    [string]$Distro,
+    [string]$WslInstallerPath
+  )
+
+  $envArgs = Get-SqlbootWslEnvArgs
   $args = @('-d', $Distro, '--', 'env') + $envArgs + @('bash', $WslInstallerPath, $CommandName) + $CommandArgs
   & wsl.exe @args
   exit $LASTEXITCODE
@@ -937,14 +919,7 @@ function Invoke-SqlbootInWslNoExit {
     [string[]]$InstallerArgs
   )
 
-  $envArgs = @()
-  foreach ($name in $SqlbootEnvNames) {
-    $value = [Environment]::GetEnvironmentVariable($name)
-    if ($null -ne $value -and $value.Length -gt 0) {
-      $envArgs += "$name=$value"
-    }
-  }
-
+  $envArgs = Get-SqlbootWslEnvArgs
   $args = @('-d', $Distro, '--', 'env') + $envArgs + @('bash', $WslInstallerPath) + $InstallerArgs
   & wsl.exe @args 2>&1 | ForEach-Object {
     if ($_ -is [System.Management.Automation.ErrorRecord]) {
@@ -956,8 +931,16 @@ function Invoke-SqlbootInWslNoExit {
   return [int]$LASTEXITCODE
 }
 
+function Stop-DockerDesktopProcesses {
+  foreach ($procName in @('Docker Desktop', 'com.docker.backend')) {
+    Get-Process -Name $procName -ErrorAction SilentlyContinue |
+      Stop-Process -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Uninstall-DockerDesktop {
   Write-Info 'Removing Docker Desktop'
+  Stop-DockerDesktopProcesses
 
   if (Test-Command 'winget.exe') {
     & winget.exe uninstall --id Docker.DockerDesktop --exact --accept-source-agreements
@@ -1070,15 +1053,20 @@ function Unregister-WslDistro {
 function Run-WindowsPurge {
   param(
     [string]$Distro,
-    [string]$WslInstallerPath
+    [string]$InstallerPath
   )
 
-  Write-Info 'Running normal sqlboot uninstall before Windows purge'
-  Write-Info "Ubuntu may ask for your Linux sudo password while removing /usr/local/bin/sqlboot."
-  Write-Info 'If a password prompt appears, type the Ubuntu password you created during WSL setup.'
-  $status = Invoke-SqlbootInWslNoExit -Distro $Distro -WslInstallerPath $WslInstallerPath -InstallerArgs @('uninstall')
-  if ($status -ne 0) {
-    throw "Normal sqlboot uninstall failed with exit code $status. Purge stopped before removing Windows-side dependencies."
+  if ($Distro -and (Test-WslDistroInitialized -Distro $Distro)) {
+    $wslInstallerPath = Convert-ToWslPath -Distro $Distro -WindowsPath $InstallerPath
+    Write-Info 'Running normal sqlboot uninstall before Windows purge'
+    Write-Info "Ubuntu may ask for your Linux sudo password while removing /usr/local/bin/sqlboot."
+    Write-Info 'If a password prompt appears, type the Ubuntu password you created during WSL setup.'
+    $status = Invoke-SqlbootInWslNoExit -Distro $Distro -WslInstallerPath $wslInstallerPath -InstallerArgs @('uninstall')
+    if ($status -ne 0) {
+      throw "Normal sqlboot uninstall failed with exit code $status. Purge stopped before removing Windows-side dependencies."
+    }
+  } else {
+    Write-Info 'No initialized WSL distro found; skipping WSL uninstall and continuing Windows purge'
   }
 
   Clear-DockerSqlbootIntegration -Distro $Distro
@@ -1105,7 +1093,7 @@ try {
       Write-Host @'
 sqlboot
 
-Bootstrap Oracle SQL*Plus workflow with Docker Oracle XE, Instant Client, WSL2 Ubuntu, and local helper commands.
+Bootstrap Oracle SQL*Plus workflow with Docker Oracle Database, Instant Client, WSL2 Ubuntu, and local helper commands.
 
 Usage:
   sqlboot init
@@ -1116,17 +1104,18 @@ Usage:
   sqlboot reset-pwd <pw>
   sqlboot stop
   sqlboot uninstall
+  sqlboot uninstall --purge
 '@
       exit 0
     }
   }
 
-  $distro = Ensure-WslUbuntu
-
   if (Test-PurgeRequested) {
-    $wslInstallerPath = Convert-ToWslPath -Distro $distro -WindowsPath $InstallerPath
-    Run-WindowsPurge -Distro $distro -WslInstallerPath $wslInstallerPath
+    $purgeDistro = Get-SqlbootDistro
+    Run-WindowsPurge -Distro $purgeDistro -InstallerPath $InstallerPath
   }
+
+  $distro = Ensure-WslUbuntu
 
   if ($CommandName -in @('init', 'start', 'status', 'logs', 'doctor', 'reset-pwd', 'stop', 'uninstall')) {
     Ensure-DockerDesktop
@@ -1138,14 +1127,14 @@ Usage:
       if (-not (Try-EnableDockerWslIntegration -Distro $distro) -and -not (Test-WslDocker $distro)) {
         if ($script:LastWslCommandError -match 'E_ACCESSDENIED|Access is denied') {
           Restart-WslService
-          throw "WSL access was denied while Docker Desktop was enabling integration. The WSL service was restarted. Close Docker Desktop popups, choose 'Restart the WSL integration' if shown, then rerun sqlboot $CommandName."
+          throw "WSL access was denied while Docker Desktop was configuring WSL integration. The WSL service was restarted. Close Docker Desktop popups, then rerun sqlboot $CommandName."
         }
 
         if ($script:LastWslCommandError -match 'Permission denied') {
-          throw "Docker Desktop's WSL integration helper is mounted but not executable inside '$distro'. In the Docker Desktop popup, choose 'Restart the WSL integration', then rerun sqlboot $CommandName."
+          throw "Docker Desktop's WSL proxy helper is not executable inside '$distro'. Ensure Docker Desktop is running, then rerun sqlboot $CommandName."
         }
 
-        throw "Docker is not reachable inside WSL distro '$distro'. In Docker Desktop, enable Settings > Resources > WSL integration for this distro, then rerun sqlboot $CommandName."
+        throw "Docker is not reachable inside WSL distro '$distro'. Ensure Docker Desktop is running on Windows, then rerun sqlboot $CommandName."
       }
     }
   }
