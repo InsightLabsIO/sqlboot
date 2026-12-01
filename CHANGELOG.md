@@ -2,6 +2,15 @@
 
 All notable changes to `sqlboot` are tracked here.
 
+## 1.0.8
+
+- Switched default Oracle image from deprecated `gvenzl/oracle-xe:21-slim` (`XEPDB1`) to native multi-arch `gvenzl/oracle-free:slim-faststart` (`oracle-free`, `FREEPDB1`, `--shm-size=1g`) with `FREE` and `XE` TNS aliases.
+- Updated macOS Docker installation from deprecated `docker` cask to `docker-desktop` and removed forced `linux/amd64` emulation for multi-arch Oracle Free images on Apple Silicon.
+- Updated Linux Docker installation to prefer official Docker CE (`docker-ce`) with `docker.io` fallback.
+- Fixed macOS Bash 3.2 `unbound variable` error on empty `DOCKER_PLATFORM_ARGS[@]`, `run_doctor` backtick command substitution bug, live `docker_pull_image` streaming, `wait_for_oracle_ready` boot-scoped log checks, cached `docker_cmd` sudo probing, and `libaio` fallback reachability.
+- Fixed Windows PowerShell bootstrapper bugs: UTF-8 no-BOM `settings-store.json` writes, `uninstall --purge` without installing WSL first, real WSL stderr propagation, and skipped duplicate `libaio` preflight on `init`.
+- Added `oxlint`, Prettier formatting, and Vitest script integrity coverage; fixed Vite CJS/ESM config warning.
+
 ## 1.0.7
 
 - Improved missing-WSL handling so Windows WSL features are installed by SQLBoot instead of only prompting the user.
