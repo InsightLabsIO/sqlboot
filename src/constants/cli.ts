@@ -1,6 +1,6 @@
 export const HELP_TEXT = `sqlboot
 
-Installs Oracle SQL*Plus, Docker Oracle XE, rlwrap, and the universal sqlboot command.
+Installs Oracle SQL*Plus, Docker Oracle Database, rlwrap, and the universal sqlboot command.
 
 Available options:
   init                      Initialize sqlboot setup
@@ -20,6 +20,7 @@ Environment overrides:
   SQLBOOT_ORACLE_CONTAINER
   SQLBOOT_ORACLE_PORT
   SQLBOOT_ORACLE_SERVICE
+  SQLBOOT_ORACLE_SHM_SIZE
   SQLBOOT_IC_BASIC_URL
   SQLBOOT_IC_SQLPLUS_URL
 `;

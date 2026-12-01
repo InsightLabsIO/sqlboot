@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # sqlboot
-# Cross-platform installer and launcher for Docker Oracle XE, Oracle SQL*Plus,
+# Cross-platform installer and launcher for Docker Oracle Database, Oracle SQL*Plus,
 # and rlwrap on macOS and Ubuntu-based Linux.
 #
 # First run:
@@ -10,7 +10,7 @@
 #
 # After setup:
 #   sqlboot start
-#   SQL> conn system/1234@XE
+#   SQL> conn system/1234@FREE
 
 set -Eeuo pipefail
 
@@ -21,11 +21,24 @@ set -Eeuo pipefail
 APP_NAME="sqlboot"
 INSTALL_PATH="/usr/local/bin/sqlboot"
 
-ORACLE_IMAGE="${SQLBOOT_ORACLE_IMAGE:-gvenzl/oracle-xe:21-slim}"
-ORACLE_CONTAINER="${SQLBOOT_ORACLE_CONTAINER:-oracle-xe}"
+ORACLE_IMAGE="${SQLBOOT_ORACLE_IMAGE:-gvenzl/oracle-free:slim-faststart}"
+if [[ -n "${SQLBOOT_ORACLE_CONTAINER:-}" ]]; then
+  ORACLE_CONTAINER="$SQLBOOT_ORACLE_CONTAINER"
+elif [[ "$ORACLE_IMAGE" == *oracle-xe* ]]; then
+  ORACLE_CONTAINER="oracle-xe"
+else
+  ORACLE_CONTAINER="oracle-free"
+fi
 ORACLE_PASSWORD="${SQLBOOT_ORACLE_PASSWORD:-1234}"
 ORACLE_PORT="${SQLBOOT_ORACLE_PORT:-1521}"
-ORACLE_SERVICE="${SQLBOOT_ORACLE_SERVICE:-XEPDB1}"
+if [[ -n "${SQLBOOT_ORACLE_SERVICE:-}" ]]; then
+  ORACLE_SERVICE="$SQLBOOT_ORACLE_SERVICE"
+elif [[ "$ORACLE_IMAGE" == *oracle-xe* ]]; then
+  ORACLE_SERVICE="XEPDB1"
+else
+  ORACLE_SERVICE="FREEPDB1"
+fi
+ORACLE_SHM_SIZE="${SQLBOOT_ORACLE_SHM_SIZE:-1g}"
 
 ORACLE_BASE_DIR="${SQLBOOT_ORACLE_BASE_DIR:-$HOME/oracle}"
 INSTANTCLIENT_PARENT="${SQLBOOT_INSTANTCLIENT_PARENT:-$ORACLE_BASE_DIR/instantclient}"
@@ -43,8 +56,8 @@ DOWNLOAD_SPEED_TIME_SECONDS="${SQLBOOT_DOWNLOAD_SPEED_TIME_SECONDS:-30}"
 LINUX_IC_VERSION="21.19.0.0.0dbru"
 # Oracle publishes 21.x ZIPs for Linux x86_64. For macOS Intel, Oracle's
 # public Instant Client ZIP packages are 19.x and are compatible with Oracle
-# Database 21c. Override SQLBOOT_IC_BASIC_URL and SQLBOOT_IC_SQLPLUS_URL if
-# you have a different macOS package source.
+# Database 21c and 23ai/26ai Free. Override SQLBOOT_IC_BASIC_URL and
+# SQLBOOT_IC_SQLPLUS_URL if you have a different macOS package source.
 MACOS_IC_VERSION="19.8.0.0.0dbru"
 LINUX_IC_DIR_VERSION="2119000"
 MACOS_IC_DIR_VERSION="198000"
@@ -56,12 +69,18 @@ MACOS_SQLPLUS_URL_DEFAULT="https://download.oracle.com/otn_software/mac/instantc
 
 OS_TYPE=""
 OS_ARCH=""
+OS_DISTRO_ID=""
+OS_DISTRO_LIKE=""
+OS_VERSION_CODENAME=""
+OS_UBUNTU_CODENAME=""
 IS_WSL="0"
 PROFILE_FILE=""
 LIB_PATH_VAR=""
 IC_BASIC_URL=""
 IC_SQLPLUS_URL=""
 DOCKER_PLATFORM_ARGS=()
+DOCKER_USE_SUDO=""
+APT_UPDATED="0"
 DETECT_OS_QUIET="0"
 
 # -----------------------------
@@ -118,32 +137,17 @@ ensure_dir() {
   mkdir -p "$1"
 }
 
-append_once() {
-  local file=$1
-  local marker=$2
-  local block=$3
-
-  touch "$file"
-  if grep -Fq "$marker" "$file"; then
-    log_ok "Environment block already present in $file"
-    return 0
-  fi
-
-  {
-    printf '\n%s\n' "$marker"
-    printf '%s\n' "$block"
-  } >>"$file"
-  log_ok "Updated $file"
-}
-
 remove_between_markers() {
   local file=$1
   local start_marker=$2
   local end_marker=$3
+  local quiet=${4:-0}
 
   [[ -f "$file" ]] || return 0
   if ! grep -Fq "$start_marker" "$file"; then
-    log_ok "No sqlboot environment block found in $file"
+    if [[ "$quiet" != "1" ]]; then
+      log_ok "No sqlboot environment block found in $file"
+    fi
     return 0
   fi
 
@@ -154,8 +158,33 @@ remove_between_markers() {
     $0 == end { skipping = 0; next }
     !skipping { print }
   ' "$file" >"$tmp_file"
-  mv "$tmp_file" "$file"
-  log_ok "Removed sqlboot environment block from $file"
+  # Preserve existing file permissions and symlink targets on profile files.
+  cat "$tmp_file" >"$file"
+  rm -f "$tmp_file"
+  if [[ "$quiet" != "1" ]]; then
+    log_ok "Removed sqlboot environment block from $file"
+  fi
+}
+
+upsert_between_markers() {
+  local file=$1
+  local start_marker=$2
+  local end_marker=$3
+  local block=$4
+
+  touch "$file"
+  if grep -Fq "$start_marker" "$file"; then
+    remove_between_markers "$file" "$start_marker" "$end_marker" 1
+  fi
+
+  {
+    if [[ -s "$file" && -n "$(tail -n 1 "$file" 2>/dev/null || true)" ]]; then
+      printf '\n'
+    fi
+    printf '%s\n' "$start_marker"
+    printf '%s\n' "$block"
+  } >>"$file"
+  log_ok "Updated $file"
 }
 
 remove_file_if_exists() {
@@ -217,9 +246,16 @@ detect_os() {
       IC_SQLPLUS_URL="${SQLBOOT_IC_SQLPLUS_URL:-$MACOS_SQLPLUS_URL_DEFAULT}"
 
       if [[ "$OS_ARCH" == "arm64" ]]; then
-        DOCKER_PLATFORM_ARGS=(--platform linux/amd64)
-        if [[ "$DETECT_OS_QUIET" != "1" ]]; then
-          log_info "Apple Silicon detected. Docker will use linux/amd64 for Oracle XE."
+        if [[ "$ORACLE_IMAGE" == *oracle-xe* ]]; then
+          DOCKER_PLATFORM_ARGS=(--platform linux/amd64)
+          if [[ "$DETECT_OS_QUIET" != "1" ]]; then
+            log_info "Apple Silicon detected. Docker will use linux/amd64 for Oracle XE."
+          fi
+        else
+          DOCKER_PLATFORM_ARGS=()
+          if [[ "$DETECT_OS_QUIET" != "1" ]]; then
+            log_info "Apple Silicon detected. Docker will use native linux/arm64 for Oracle Database."
+          fi
         fi
       elif [[ "$OS_ARCH" != "x86_64" ]]; then
         die "Unsupported macOS architecture: $OS_ARCH"
@@ -240,9 +276,11 @@ detect_os() {
       if [[ -r /etc/os-release ]]; then
         # shellcheck disable=SC1091
         . /etc/os-release
-        local distro="${ID:-}"
-        local like="${ID_LIKE:-}"
-        if [[ "$distro" != "ubuntu" && "$distro" != "zorin" && "$like" != *"ubuntu"* && "$like" != *"debian"* ]]; then
+        OS_DISTRO_ID="${ID:-}"
+        OS_DISTRO_LIKE="${ID_LIKE:-}"
+        OS_VERSION_CODENAME="${VERSION_CODENAME:-}"
+        OS_UBUNTU_CODENAME="${UBUNTU_CODENAME:-}"
+        if [[ "$OS_DISTRO_ID" != "ubuntu" && "$OS_DISTRO_ID" != "zorin" && "$OS_DISTRO_LIKE" != *"ubuntu"* && "$OS_DISTRO_LIKE" != *"debian"* ]]; then
           die "Unsupported Linux distribution: ${PRETTY_NAME:-unknown}. This installer supports Ubuntu-based Linux, including Zorin OS."
         fi
       else
@@ -273,6 +311,14 @@ detect_os() {
 # -----------------------------
 
 install_homebrew_if_missing() {
+  if ! command_exists brew; then
+    if [[ -x /opt/homebrew/bin/brew ]]; then
+      eval "$(/opt/homebrew/bin/brew shellenv)"
+    elif [[ -x /usr/local/bin/brew ]]; then
+      eval "$(/usr/local/bin/brew shellenv)"
+    fi
+  fi
+
   if command_exists brew; then
     log_ok "Homebrew is already installed"
     return 0
@@ -295,21 +341,27 @@ install_packages_macos() {
   install_homebrew_if_missing
 
   log_info "Installing required macOS packages"
-  brew list curl >/dev/null 2>&1 || brew install curl
-  brew list unzip >/dev/null 2>&1 || brew install unzip
-  brew list rlwrap >/dev/null 2>&1 || brew install rlwrap
+  command_exists curl || brew install curl
+  command_exists unzip || brew install unzip
+  command_exists rlwrap || brew install rlwrap
   log_ok "Required macOS packages are available"
+}
+
+apt_update_once() {
+  if [[ "$APT_UPDATED" != "1" ]]; then
+    run_sudo apt-get update
+    APT_UPDATED="1"
+  fi
 }
 
 install_packages_linux() {
   require_command apt-get
 
   log_info "Installing required Linux packages"
-  run_sudo apt-get update
+  apt_update_once
   run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y curl unzip rlwrap ca-certificates
-  install_libaio_package
+  install_libaio_package || true
   ensure_libaio_runtime
-  run_sudo apt-get clean
   log_ok "Required Linux packages are available"
 }
 
@@ -342,7 +394,8 @@ install_libaio_package() {
     done
   fi
 
-  run_sudo apt-get update
+  APT_UPDATED="0"
+  apt_update_once
   for package_name in libaio1t64 libaio1 libaio-dev; do
     if apt-cache show "$package_name" >/dev/null 2>&1 && run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$package_name"; then
       return 0
@@ -369,7 +422,10 @@ libaio_runtime_available() {
   local spath=${1:-}
 
   if [[ -n "$spath" && -x "$spath" ]]; then
-    if LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null | grep -Fq 'libaio.so.1 => not found'; then
+    local ldd_output
+    ldd_output="$(LD_LIBRARY_PATH="$(dirname "$spath"):${LD_LIBRARY_PATH:-}" ldd "$spath" 2>/dev/null || true)"
+    [[ -n "$ldd_output" ]] || return 1
+    if printf '%s\n' "$ldd_output" | grep -Fq 'libaio.so.1 => not found'; then
       return 1
     fi
     return 0
@@ -390,16 +446,15 @@ ensure_libaio_runtime() {
 
   require_command apt-get
   log_info "Installing SQL*Plus runtime dependency libaio"
-  run_sudo apt-get update
+  apt_update_once
   install_libaio_package || true
-  run_sudo apt-get clean
 
   if libaio_runtime_available "$spath"; then
     return 0
   fi
 
   local libaio_candidate
-  libaio_candidate="$(find /usr/lib /lib -type f \( -name 'libaio.so.1*' -o -name 'libaio.so.*' \) -print 2>/dev/null | sort | head -n 1 || true)"
+  libaio_candidate="$(find /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu /lib -maxdepth 2 -type f \( -name 'libaio.so.1*' -o -name 'libaio.so.*' \) -print 2>/dev/null | sort | head -n 1 || true)"
   if [[ -z "$libaio_candidate" ]]; then
     local arch
     arch="$(dpkg --print-architecture 2>/dev/null || true)"
@@ -424,7 +479,7 @@ ensure_libaio_runtime() {
         fi
       done
       if [[ -n "$libaio_candidate" ]]; then
-        run_sudo cp "$libaio_candidate" /usr/local/lib/libaio.so.1
+        run_sudo install -m 0755 "$libaio_candidate" /usr/local/lib/libaio.so.1
         libaio_candidate="/usr/local/lib/libaio.so.1"
       fi
       rm -rf "$tmp_dir"
@@ -464,10 +519,20 @@ docker_is_ready() {
 
 docker_is_accessible() {
   if docker_is_ready; then
+    DOCKER_USE_SUDO="0"
     return 0
   fi
 
-  [[ "$OS_TYPE" == "linux" ]] && need_sudo && run_sudo docker info >/dev/null 2>&1
+  if [[ "$OS_TYPE" == "linux" ]] && need_sudo && run_sudo docker info >/dev/null 2>&1; then
+    DOCKER_USE_SUDO="1"
+    return 0
+  fi
+
+  return 1
+}
+
+macos_docker_desktop_installed() {
+  [[ -d /Applications/Docker.app || -d "$HOME/Applications/Docker.app" ]] || open -Ra Docker >/dev/null 2>&1
 }
 
 launch_docker_macos() {
@@ -495,11 +560,11 @@ launch_docker_macos() {
 install_docker_macos() {
   install_homebrew_if_missing
 
-  if command_exists docker; then
-    log_ok "Docker CLI is already installed"
+  if command_exists docker && macos_docker_desktop_installed; then
+    log_ok "Docker Desktop is already installed"
   else
     log_info "Installing Docker Desktop"
-    brew install --cask docker
+    brew install --cask docker-desktop
     log_ok "Docker Desktop installed"
   fi
 
@@ -508,7 +573,62 @@ install_docker_macos() {
     softwareupdate --install-rosetta --agree-to-license || true
   fi
 
+  DOCKER_USE_SUDO=""
   launch_docker_macos
+}
+
+install_docker_ce_linux() {
+  local repo_os=""
+  local codename=""
+
+  if [[ "$OS_DISTRO_ID" == "debian" || ( "$OS_DISTRO_ID" != "ubuntu" && "$OS_DISTRO_LIKE" != *"ubuntu"* && "$OS_DISTRO_LIKE" == *"debian"* ) ]]; then
+    repo_os="debian"
+    codename="$OS_VERSION_CODENAME"
+  else
+    repo_os="ubuntu"
+    codename="${OS_UBUNTU_CODENAME:-$OS_VERSION_CODENAME}"
+  fi
+
+  [[ -n "$codename" ]] || return 1
+
+  local arch
+  arch="$(dpkg --print-architecture 2>/dev/null || true)"
+  [[ -n "$arch" ]] || return 1
+
+  log_info "Installing Docker CE"
+
+  if ! command_exists gpg; then
+    apt_update_once
+    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y gnupg || return 1
+  fi
+
+  local tmp_gpg
+  tmp_gpg="$(mktemp)"
+  if ! curl -fsSL "https://download.docker.com/linux/${repo_os}/gpg" | gpg --dearmor -o "$tmp_gpg" 2>/dev/null; then
+    rm -f "$tmp_gpg"
+    return 1
+  fi
+
+  run_sudo install -m 0755 -d /etc/apt/keyrings
+  run_sudo install -m 0644 "$tmp_gpg" /etc/apt/keyrings/docker.gpg
+  rm -f "$tmp_gpg"
+
+  local tmp_list
+  tmp_list="$(mktemp)"
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/%s %s stable\n' \
+    "$arch" "$repo_os" "$codename" >"$tmp_list"
+  run_sudo install -m 0644 "$tmp_list" /etc/apt/sources.list.d/docker.list
+  rm -f "$tmp_list"
+
+  if ! run_sudo apt-get update || ! run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; then
+    run_sudo rm -f /etc/apt/sources.list.d/docker.list
+    APT_UPDATED="0"
+    return 1
+  fi
+
+  APT_UPDATED="1"
+  log_ok "Docker CE installed"
+  return 0
 }
 
 install_docker_linux() {
@@ -527,6 +647,7 @@ install_docker_linux() {
       die "Docker is not reachable from WSL. Start Docker Desktop on Windows, then rerun sqlboot init."
     fi
 
+    DOCKER_USE_SUDO="0"
     log_ok "Docker Desktop is reachable from WSL"
     return 0
   fi
@@ -534,18 +655,23 @@ install_docker_linux() {
   if command_exists docker; then
     log_ok "Docker is already installed"
   else
-    log_info "Installing docker.io"
-    run_sudo apt-get update
-    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io
-    log_ok "docker.io installed"
+    if ! install_docker_ce_linux; then
+      log_info "Docker CE repository unavailable; falling back to docker.io"
+      apt_update_once
+      run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io
+      log_ok "docker.io installed"
+    fi
+    run_sudo apt-get clean
   fi
 
+  DOCKER_USE_SUDO=""
   log_info "Enabling Docker service"
   run_sudo systemctl enable docker
   run_sudo systemctl start docker
 
   if ! docker_is_ready; then
     if need_sudo && run_sudo docker info >/dev/null 2>&1; then
+      DOCKER_USE_SUDO="1"
       log_info "Adding current user to docker group"
       run_sudo usermod -aG docker "$USER"
       log_ok "User added to docker group. A new login may be required; this run will use sudo for Docker where needed."
@@ -553,6 +679,7 @@ install_docker_linux() {
       die "Docker service is not ready."
     fi
   else
+    DOCKER_USE_SUDO="0"
     log_ok "Docker is ready"
   fi
 }
@@ -599,6 +726,7 @@ setup_wsl_windows_docker_proxy() {
   rm -f "$tmp_file"
 
   hash -r 2>/dev/null || true
+  DOCKER_USE_SUDO=""
   log_ok "Configured WSL Docker proxy to Docker Desktop"
 }
 
@@ -639,14 +767,15 @@ make_docker_config_arg_path() {
 
 docker_pull_image() {
   local image=$1
-  local output
+  local pull_log
+  pull_log="$(mktemp)"
 
-  if output="$(docker_cmd pull "${DOCKER_PLATFORM_ARGS[@]}" "$image" 2>&1)"; then
-    printf '%s\n' "$output"
+  if docker_cmd pull ${DOCKER_PLATFORM_ARGS[@]+"${DOCKER_PLATFORM_ARGS[@]}"} "$image" 2>&1 | tee "$pull_log"; then
+    rm -f "$pull_log"
     return 0
   fi
 
-  if printf '%s\n' "$output" | docker_error_is_missing_desktop_credential_helper; then
+  if docker_error_is_missing_desktop_credential_helper <"$pull_log"; then
     log_info "Docker Desktop credential helper is unavailable; retrying with a temporary Docker config"
 
     local tmp_docker_config
@@ -655,22 +784,28 @@ docker_pull_image() {
     local docker_config_arg_path
     docker_config_arg_path="$(make_docker_config_arg_path "$tmp_docker_config")"
 
-    if docker_cmd --config "$docker_config_arg_path" pull "${DOCKER_PLATFORM_ARGS[@]}" "$image"; then
-      rm -rf "$tmp_docker_config"
+    if docker_cmd --config "$docker_config_arg_path" pull ${DOCKER_PLATFORM_ARGS[@]+"${DOCKER_PLATFORM_ARGS[@]}"} "$image"; then
+      rm -rf "$tmp_docker_config" "$pull_log"
       return 0
     fi
 
     rm -rf "$tmp_docker_config"
   fi
 
-  printf '%s\n' "$output" >&2
+  rm -f "$pull_log"
   return 1
 }
 
 docker_cmd() {
-  if docker_is_ready; then
+  if [[ "$DOCKER_USE_SUDO" == "0" ]]; then
+    docker "$@"
+  elif [[ "$DOCKER_USE_SUDO" == "1" ]]; then
+    run_sudo docker "$@"
+  elif docker_is_ready; then
+    DOCKER_USE_SUDO="0"
     docker "$@"
   elif [[ "$OS_TYPE" == "linux" ]] && need_sudo; then
+    DOCKER_USE_SUDO="1"
     run_sudo docker "$@"
   else
     docker "$@"
@@ -678,17 +813,18 @@ docker_cmd() {
 }
 
 ensure_docker_running() {
-  if docker_is_ready; then
+  if docker_is_accessible; then
     return 0
   fi
 
   if [[ "$OS_TYPE" == "macos" ]]; then
     launch_docker_macos
   elif [[ "$IS_WSL" == "1" ]]; then
-    die "Docker is not reachable from WSL. Start Docker Desktop and enable WSL integration for this distro."
+    die "Docker is not reachable from WSL. Start Docker Desktop on Windows, then rerun sqlboot."
   else
     run_sudo systemctl start docker
-    if ! docker_is_ready && ! run_sudo docker info >/dev/null 2>&1; then
+    DOCKER_USE_SUDO=""
+    if ! docker_is_accessible; then
       die "Docker is not running and could not be started."
     fi
   fi
@@ -703,9 +839,9 @@ install_and_setup_docker() {
 
   ensure_docker_running
 
-  log_info "Pulling Oracle XE image"
+  log_info "Pulling Oracle Database image ($ORACLE_IMAGE)"
   docker_pull_image "$ORACLE_IMAGE"
-  log_ok "Oracle XE image is available"
+  log_ok "Oracle Database image is available"
 
   create_oracle_container
 }
@@ -728,7 +864,7 @@ require_docker_ready() {
     if [[ "$OS_TYPE" == "macos" ]]; then
       die "Docker not running. Start Docker Desktop."
     elif [[ "$IS_WSL" == "1" ]]; then
-      die "Docker not reachable in WSL. Start Docker Desktop, enable WSL integration."
+      die "Docker not reachable in WSL. Start Docker Desktop."
     else
       die "Docker not running. Start Docker service."
     fi
@@ -741,14 +877,21 @@ create_oracle_container() {
     return 0
   fi
 
-  log_info "Creating Oracle XE container"
-  docker_cmd run -d \
-    "${DOCKER_PLATFORM_ARGS[@]}" \
-    --name "$ORACLE_CONTAINER" \
-    -p "${ORACLE_PORT}:1521" \
-    -e ORACLE_PASSWORD="$ORACLE_PASSWORD" \
-    --restart unless-stopped \
-    "$ORACLE_IMAGE" >/dev/null
+  local run_args=(
+    -d
+    ${DOCKER_PLATFORM_ARGS[@]+"${DOCKER_PLATFORM_ARGS[@]}"}
+    --name "$ORACLE_CONTAINER"
+    -p "${ORACLE_PORT}:1521"
+    -e "ORACLE_PASSWORD=${ORACLE_PASSWORD}"
+    --restart unless-stopped
+  )
+
+  if [[ -n "$ORACLE_SHM_SIZE" ]]; then
+    run_args+=(--shm-size "$ORACLE_SHM_SIZE")
+  fi
+
+  log_info "Creating Oracle Database container ($ORACLE_CONTAINER)"
+  docker_cmd run "${run_args[@]}" "$ORACLE_IMAGE" >/dev/null
 
   log_ok "Container $ORACLE_CONTAINER created"
 }
@@ -757,6 +900,10 @@ start_oracle_container() {
   ensure_docker_running
 
   if ! container_exists; then
+    if ! docker_cmd image inspect "$ORACLE_IMAGE" >/dev/null 2>&1; then
+      log_info "Pulling Oracle Database image ($ORACLE_IMAGE)"
+      docker_pull_image "$ORACLE_IMAGE"
+    fi
     create_oracle_container
   fi
 
@@ -770,23 +917,31 @@ start_oracle_container() {
 }
 
 wait_for_oracle_ready() {
-  log_info "Waiting for Oracle XE to be ready"
+  log_info "Waiting for Oracle Database to be ready"
+
+  local started_at
+  started_at="$(docker_cmd inspect -f '{{.State.StartedAt}}' "$ORACLE_CONTAINER" 2>/dev/null || true)"
 
   local elapsed=0
   while (( elapsed < READY_TIMEOUT_SECONDS )); do
-    if docker_cmd logs --tail 300 "$ORACLE_CONTAINER" 2>&1 | grep -Fq "DATABASE IS READY TO USE"; then
-      log_ok "Oracle XE is ready"
+    if [[ -n "$started_at" ]]; then
+      if docker_cmd logs --since "$started_at" --tail 300 "$ORACLE_CONTAINER" 2>&1 | grep -Fq "DATABASE IS READY TO USE"; then
+        log_ok "Oracle Database is ready"
+        return 0
+      fi
+    elif docker_cmd logs --tail 300 "$ORACLE_CONTAINER" 2>&1 | grep -Fq "DATABASE IS READY TO USE"; then
+      log_ok "Oracle Database is ready"
       return 0
     fi
 
     if sqlplus_connection_ready; then
-      log_ok "Oracle XE is ready"
+      log_ok "Oracle Database is ready"
       return 0
     fi
 
     if ! container_is_running; then
       docker_cmd logs --tail 80 "$ORACLE_CONTAINER" >&2 || true
-      die "Container $ORACLE_CONTAINER stopped before Oracle XE became ready."
+      die "Container $ORACLE_CONTAINER stopped before Oracle Database became ready."
     fi
 
     sleep 5
@@ -794,7 +949,7 @@ wait_for_oracle_ready() {
   done
 
   docker_cmd logs --tail 120 "$ORACLE_CONTAINER" >&2 || true
-  die "Oracle XE did not become ready within ${READY_TIMEOUT_SECONDS}s."
+  die "Oracle Database did not become ready within ${READY_TIMEOUT_SECONDS}s."
 }
 
 sqlplus_connection_ready() {
@@ -809,7 +964,12 @@ sqlplus_connection_ready() {
   export PATH="$(dirname "$spath"):$PATH"
   export "$LIB_PATH_VAR=$(dirname "$spath"):${!LIB_PATH_VAR:-}"
 
-  printf 'conn system/%s@XE\nexit\n' "$ORACLE_PASSWORD" | "$spath" -L -S /nolog >/dev/null 2>&1
+  local connect_pw="$ORACLE_PASSWORD"
+  if [[ "$connect_pw" != *\"* ]]; then
+    connect_pw="\"$connect_pw\""
+  fi
+
+  printf 'conn system/%s@XE\nexit\n' "$connect_pw" | "$spath" -L -S /nolog >/dev/null 2>&1
 }
 
 # -----------------------------
@@ -888,7 +1048,20 @@ install_instant_client() {
 setup_tnsnames() {
   ensure_dir "$TNS_ADMIN_DIR"
 
-  cat >"$TNSNAMES_FILE" <<EOF
+  {
+    if [[ "$ORACLE_SERVICE" == "FREEPDB1" ]]; then
+      cat <<EOF
+FREE =
+  (DESCRIPTION =
+    (ADDRESS = (PROTOCOL = TCP)(HOST = localhost)(PORT = ${ORACLE_PORT}))
+    (CONNECT_DATA =
+      (SERVICE_NAME = ${ORACLE_SERVICE})
+    )
+  )
+
+EOF
+    fi
+    cat <<EOF
 XE =
   (DESCRIPTION =
     (ADDRESS = (PROTOCOL = TCP)(HOST = localhost)(PORT = ${ORACLE_PORT}))
@@ -897,6 +1070,7 @@ XE =
     )
   )
 EOF
+  } >"$TNSNAMES_FILE"
 
   log_ok "Configured $TNSNAMES_FILE"
 }
@@ -907,17 +1081,18 @@ setup_environment() {
   [[ -n "$ic_dir" ]] || die "Instant Client directory not found."
 
   local marker="# >>> sqlboot environment >>>"
+  local end_marker="# <<< sqlboot environment <<<"
   local block
   block="$(cat <<EOF
 export SQLBOOT_ORACLE_HOME="$ORACLE_BASE_DIR"
 export TNS_ADMIN="$TNS_ADMIN_DIR"
 export PATH="$ic_dir:\$PATH"
 export ${LIB_PATH_VAR}="$ic_dir:\${${LIB_PATH_VAR}:-}"
-# <<< sqlboot environment <<<
+$end_marker
 EOF
 )"
 
-  append_once "$PROFILE_FILE" "$marker" "$block"
+  upsert_between_markers "$PROFILE_FILE" "$marker" "$end_marker" "$block"
 
   export SQLBOOT_ORACLE_HOME="$ORACLE_BASE_DIR"
   export TNS_ADMIN="$TNS_ADMIN_DIR"
@@ -945,8 +1120,14 @@ write_launcher() {
   chmod +x "$tmp_file"
 
   log_info "Installing sqlboot command to $INSTALL_PATH"
-  run_sudo mkdir -p "$(dirname "$INSTALL_PATH")"
-  run_sudo install -m 0755 "$tmp_file" "$INSTALL_PATH"
+  local install_dir
+  install_dir="$(dirname "$INSTALL_PATH")"
+  if [[ -d "$install_dir" && -w "$install_dir" ]]; then
+    install -m 0755 "$tmp_file" "$INSTALL_PATH"
+  else
+    run_sudo mkdir -p "$install_dir"
+    run_sudo install -m 0755 "$tmp_file" "$INSTALL_PATH"
+  fi
   rm -f "$tmp_file"
   log_ok "Installed $INSTALL_PATH"
 }
@@ -1027,6 +1208,12 @@ show_status() {
   else
     printf '  Launcher: missing\n'
   fi
+
+  if command_exists rlwrap; then
+    printf '  rlwrap: ok\n'
+  else
+    printf '  rlwrap: missing\n'
+  fi
 }
 
 show_logs() {
@@ -1066,7 +1253,7 @@ run_doctor() {
       if [[ "$OS_TYPE" == "macos" ]]; then
         next_step="Start Docker Desktop, wait until ready, rerun doctor."
       elif [[ "$IS_WSL" == "1" ]]; then
-        next_step="Start Docker Desktop on Windows, enable WSL integration, rerun doctor."
+        next_step="Start Docker Desktop on Windows, rerun doctor."
       else
         next_step="Start Docker service, then rerun doctor."
       fi
@@ -1079,7 +1266,29 @@ run_doctor() {
     printf '  SQL*Plus: missing\n'
     failures=$((failures + 1))
     if [[ -z "$next_step" ]]; then
-      next_step="Run `sqlboot init`."
+      next_step='Run `sqlboot init`.'
+    fi
+  fi
+
+  if [[ "$OS_TYPE" == "linux" ]]; then
+    if libaio_runtime_available "$spath"; then
+      printf '  libaio runtime: ok\n'
+    else
+      printf '  libaio runtime: missing\n'
+      failures=$((failures + 1))
+      if [[ -z "$next_step" ]]; then
+        next_step='Run `sqlboot init` or `sqlboot start` to repair libaio.'
+      fi
+    fi
+  fi
+
+  if command_exists rlwrap; then
+    printf '  rlwrap: ok\n'
+  else
+    printf '  rlwrap: missing\n'
+    failures=$((failures + 1))
+    if [[ -z "$next_step" ]]; then
+      next_step='Run `sqlboot init`.'
     fi
   fi
 
@@ -1089,7 +1298,7 @@ run_doctor() {
     printf '  TNS config: missing\n'
     failures=$((failures + 1))
     if [[ -z "$next_step" ]]; then
-      next_step="Run `sqlboot init`."
+      next_step='Run `sqlboot init`.'
     fi
   fi
 
@@ -1099,7 +1308,7 @@ run_doctor() {
     printf '  Launcher: missing\n'
     failures=$((failures + 1))
     if [[ -z "$next_step" ]]; then
-      next_step="Run `sqlboot init`."
+      next_step='Run `sqlboot init`.'
     fi
   fi
 
@@ -1111,14 +1320,14 @@ run_doctor() {
         printf '  Oracle container: stopped\n'
         failures=$((failures + 1))
         if [[ -z "$next_step" ]]; then
-          next_step="Start container or rerun `sqlboot init`."
+          next_step='Start container with `sqlboot start` or rerun `sqlboot init`.'
         fi
       fi
     else
       printf '  Oracle container: missing\n'
       failures=$((failures + 1))
       if [[ -z "$next_step" ]]; then
-        next_step="Run `sqlboot init`."
+        next_step='Run `sqlboot init`.'
       fi
     fi
   else
@@ -1141,6 +1350,7 @@ reset_password() {
   detect_os
   require_docker_ready
   container_exists || die "Container $ORACLE_CONTAINER does not exist."
+  container_is_running || die "Container $ORACLE_CONTAINER is not running. Start it with: sqlboot start"
 
   log_info "Resetting Oracle password for $ORACLE_CONTAINER"
   docker_cmd exec "$ORACLE_CONTAINER" resetPassword "$new_password"
@@ -1201,7 +1411,11 @@ remove_oracle_container_and_image() {
 remove_launcher() {
   if [[ -e "$INSTALL_PATH" || -L "$INSTALL_PATH" ]]; then
     log_info "Removing sqlboot command from $INSTALL_PATH"
-    run_sudo rm -f "$INSTALL_PATH"
+    if [[ -w "$(dirname "$INSTALL_PATH")" ]]; then
+      rm -f "$INSTALL_PATH"
+    else
+      run_sudo rm -f "$INSTALL_PATH"
+    fi
     log_ok "Removed $INSTALL_PATH"
   else
     log_ok "$INSTALL_PATH does not exist"
@@ -1247,6 +1461,7 @@ run_install() {
   install_required_packages
   install_and_setup_docker
   install_instant_client
+  ensure_libaio_runtime
   setup_tnsnames
   setup_environment
   setup_rlwrap
@@ -1254,14 +1469,18 @@ run_install() {
   start_oracle_container
   wait_for_oracle_ready
 
-  printf '\nSetup complete.\nRun:\nsqlboot\n\nThen inside SQL*Plus:\nconn system/%s@XE\n' "$ORACLE_PASSWORD"
+  if [[ "$ORACLE_SERVICE" == "FREEPDB1" ]]; then
+    printf '\nSetup complete.\nRun:\nsqlboot start\n\nThen inside SQL*Plus:\nconn system/%s@FREE\n(XE alias also works: conn system/%s@XE)\n' "$ORACLE_PASSWORD" "$ORACLE_PASSWORD"
+  else
+    printf '\nSetup complete.\nRun:\nsqlboot start\n\nThen inside SQL*Plus:\nconn system/%s@XE\n' "$ORACLE_PASSWORD"
+  fi
 }
 
 print_usage() {
   cat <<EOF
 sqlboot
 
-Bootstrap Oracle SQL*Plus workflow with Docker Oracle XE, Instant Client, rlwrap, and local helper commands.
+Bootstrap Oracle SQL*Plus workflow with Docker Oracle Database, Instant Client, rlwrap, and local helper commands.
 
 Usage:
   sqlboot                 Show this help
@@ -1298,6 +1517,7 @@ Environment overrides:
   SQLBOOT_ORACLE_CONTAINER
   SQLBOOT_ORACLE_PORT
   SQLBOOT_ORACLE_SERVICE
+  SQLBOOT_ORACLE_SHM_SIZE
   SQLBOOT_IC_BASIC_URL
   SQLBOOT_IC_SQLPLUS_URL
 EOF

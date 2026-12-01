@@ -1,16 +1,16 @@
-import { defineConfig } from 'tsup';
+import { defineConfig } from "tsup";
 
 export default defineConfig([
   {
-    entry: ['./src/cli/index.ts'],
-    format: ['cjs'],
+    entry: ["./src/cli/index.ts"],
+    format: ["cjs"],
     dts: false,
     clean: true,
     bundle: true,
     splitting: false,
     sourcemap: false,
-    target: 'node16',
-    minify: 'terser',
-    outDir: 'dist'
-  }
+    target: "node16",
+    minify: "terser",
+    outDir: "dist",
+  },
 ]);

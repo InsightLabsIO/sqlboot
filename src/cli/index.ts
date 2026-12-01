@@ -1,51 +1,60 @@
 #!/usr/bin/env node
 
-'use strict';
+"use strict";
 
-import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 
-import { printHelp } from '../helpers/help';
+import { printHelp } from "../helpers/help";
 import {
   ensureInstallerExecutable,
   getBash,
   resolveInstallerPath,
   resolveWindowsBootstrapperPath,
-  supportedPlatforms
-} from '../helpers/installer';
-import type { CliDeps } from '../types/cli';
-import { logError } from '../utils/logger';
+  supportedPlatforms,
+} from "../helpers/installer";
+import type { CliDeps } from "../types/cli";
+import { logError } from "../utils/logger";
 
-const NO_ARG_COMMANDS = new Set(['status', 'logs', 'doctor', 'stop', 'uninstall']);
+const NO_ARG_COMMANDS = new Set([
+  "status",
+  "logs",
+  "doctor",
+  "stop",
+  "uninstall",
+]);
 
 function invalidCommand(args: string[], deps: CliDeps): null {
-  logError(`Invalid command: ${args.join(' ')}. Use "sqlboot help" for usage.`, deps.stderr);
+  logError(
+    `Invalid command: ${args.join(" ")}. Use "sqlboot help" for usage.`,
+    deps.stderr,
+  );
   return null;
 }
 
 function getInstallerArgs(args: string[], deps: CliDeps): string[] | null {
-  if (args[0] === 'help' && args.length === 1) {
-    return ['help'];
+  if (args[0] === "help" && args.length === 1) {
+    return ["help"];
   }
 
-  if (args[0] === 'init' && args.length === 1) {
-    return ['init'];
+  if (args[0] === "init" && args.length === 1) {
+    return ["init"];
   }
 
-  if (args[0] === 'start' && args.length === 1) {
-    return ['start'];
+  if (args[0] === "start" && args.length === 1) {
+    return ["start"];
   }
 
   if (NO_ARG_COMMANDS.has(args[0]) && args.length === 1) {
     return args;
   }
 
-  if (args[0] === 'uninstall' && args[1] === '--purge' && args.length === 2) {
+  if (args[0] === "uninstall" && args[1] === "--purge" && args.length === 2) {
     return args;
   }
 
-  if (args[0] === 'reset-pwd' && args.length === 2) {
+  if (args[0] === "reset-pwd" && args.length === 2 && args[1].length > 0) {
     return args;
   }
 
@@ -64,7 +73,10 @@ export function runCli(args: string[], deps: CliDeps): number {
   }
 
   if (!supportedPlatforms.has(deps.platform)) {
-    logError(`Unsupported platform: ${deps.platform}. sqlboot supports macOS, Linux, and Windows through WSL2 Ubuntu.`, deps.stderr);
+    logError(
+      `Unsupported platform: ${deps.platform}. sqlboot supports macOS, Linux, and Windows through WSL2 Ubuntu.`,
+      deps.stderr,
+    );
     return 1;
   }
 
@@ -77,31 +89,31 @@ export function runCli(args: string[], deps: CliDeps): number {
     return 1;
   }
 
-  if (deps.platform === 'win32') {
+  if (deps.platform === "win32") {
     const windowsBootstrapperPath = resolveWindowsBootstrapperPath(deps);
     if (!windowsBootstrapperPath) {
       return 1;
     }
 
     const windowsArgs = [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
       windowsBootstrapperPath,
-      '-InstallerPath',
+      "-InstallerPath",
       installerPath,
-      '-CommandName',
-      installerArgs[0]
+      "-CommandName",
+      installerArgs[0],
     ];
 
     if (installerArgs.length > 1) {
-      windowsArgs.push('-CommandArgs', ...installerArgs.slice(1));
+      windowsArgs.push("-CommandArgs", ...installerArgs.slice(1));
     }
 
-    const result = deps.spawnSync('powershell.exe', windowsArgs, {
-      stdio: 'inherit',
-      env: deps.env
+    const result = deps.spawnSync("powershell.exe", windowsArgs, {
+      stdio: "inherit",
+      env: deps.env,
     });
 
     if (result.error) {
@@ -118,8 +130,8 @@ export function runCli(args: string[], deps: CliDeps): number {
   }
 
   const result = deps.spawnSync(bash, [installerPath, ...installerArgs], {
-    stdio: 'inherit',
-    env: deps.env
+    stdio: "inherit",
+    env: deps.env,
   });
 
   if (result.error) {
@@ -139,7 +151,7 @@ const defaultDeps: CliDeps = {
   installerDirname: __dirname,
   fs,
   os,
-  spawnSync
+  spawnSync,
 };
 
 export function main(deps: CliDeps = defaultDeps): void {

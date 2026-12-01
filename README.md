@@ -4,15 +4,15 @@
 
 Live site: https://sqlboot.js.org
 
-It installs required OS packages, prepares Oracle Instant Client, starts Oracle XE in Docker, writes `tnsnames.ora`, enables `rlwrap` history, then installs global `sqlboot` launcher.
+It installs required OS packages, prepares Oracle Instant Client, starts Oracle Database Free in Docker, writes `tnsnames.ora`, enables `rlwrap` history, then installs global `sqlboot` launcher.
 
 ## Why sqlboot
 
 - One-step Oracle SQL*Plus setup for macOS, Ubuntu-based Linux, Zorin OS, WSL2 Ubuntu, and Windows hosts through WSL2 Ubuntu
-- Docker Oracle XE container with sane defaults
+- Native multi-arch Docker Oracle Database Free container (`amd64` + `arm64`, zero emulation warnings on Apple Silicon)
 - Oracle Instant Client + SQL*Plus download and shell wiring
 - Persistent SQL*Plus history through `rlwrap`
-- Generated `XE` alias for fast local connect flow
+- Generated `FREE` and `XE` aliases for fast local connect flow
 - Repeatable local setup without manual Oracle client docs chase
 
 ## Install
@@ -33,18 +33,20 @@ sqlboot start
 Inside SQL*Plus:
 
 ```sql
-conn system/1234@XE
+conn system/1234@FREE
 ```
+
+(`conn system/1234@XE` also works via the included compatibility alias.)
 
 ## What sqlboot sets up
 
 `sqlboot` handles all of this:
 
 - installs `curl`, `unzip`, `rlwrap`
-- installs Docker Desktop on macOS or `docker.io` on Ubuntu-based Linux
-- uses Docker Desktop WSL integration on WSL2 Ubuntu
-- pulls `gvenzl/oracle-xe:21-slim`
-- creates and starts `oracle-xe` container
+- installs Docker Desktop (`docker-desktop` cask) on macOS or Docker CE (with `docker.io` fallback) on Ubuntu-based Linux
+- uses a WSL Docker proxy to Docker Desktop on WSL2 Ubuntu
+- pulls `gvenzl/oracle-free:slim-faststart`
+- creates and starts `oracle-free` container
 - downloads Oracle Instant Client and SQL*Plus
 - writes `~/oracle/instantclient/network/admin/tnsnames.ora`
 - exports SQL*Plus env vars in shell profile
@@ -59,7 +61,7 @@ Remove sqlboot-managed resources:
 sqlboot uninstall
 ```
 
-This removes the Oracle XE container and image, Oracle Instant Client files, generated shell environment block, SQL*Plus history file, and `/usr/local/bin/sqlboot`.
+This removes the Oracle container and image, Oracle Instant Client files, generated shell environment block, SQL*Plus history file, and `/usr/local/bin/sqlboot`.
 
 Shared system dependencies are left installed because they may be used outside sqlboot: Docker, Homebrew, `curl`, `unzip`, `rlwrap`, and apt packages.
 
@@ -88,16 +90,17 @@ The Windows bootstrapper installs or starts WSL2 Ubuntu and Docker Desktop when 
 
 ## Defaults
 
-| Setting | Value |
-| --- | --- |
-| Docker image | `gvenzl/oracle-xe:21-slim` |
-| Container name | `oracle-xe` |
-| Host port | `1521` |
-| Oracle password | `1234` |
-| Service name | `XEPDB1` |
-| TNS alias | `XE` |
-| Instant Client path | `~/oracle/instantclient` |
-| SQL history file | `~/.sqlplus_history` |
+| Setting             | Value                               |
+| ------------------- | ----------------------------------- |
+| Docker image        | `gvenzl/oracle-free:slim-faststart` |
+| Container name      | `oracle-free`                       |
+| Host port           | `1521`                              |
+| Oracle password     | `1234`                              |
+| Service name        | `FREEPDB1`                          |
+| TNS alias           | `FREE`, `XE`                        |
+| Shared memory       | `1g`                                |
+| Instant Client path | `~/oracle/instantclient`            |
+| SQL history file    | `~/.sqlplus_history`                |
 
 ## Configuration
 
@@ -115,6 +118,7 @@ SQLBOOT_ORACLE_IMAGE
 SQLBOOT_ORACLE_CONTAINER
 SQLBOOT_ORACLE_PORT
 SQLBOOT_ORACLE_SERVICE
+SQLBOOT_ORACLE_SHM_SIZE
 SQLBOOT_IC_BASIC_URL
 SQLBOOT_IC_SQLPLUS_URL
 SQLBOOT_READY_TIMEOUT_SECONDS
@@ -141,7 +145,13 @@ SQLBOOT_ORACLE_PASSWORD='super-secret' npx sqlboot init
 Use different Oracle image:
 
 ```sh
-SQLBOOT_ORACLE_IMAGE='gvenzl/oracle-xe:21-full' npx sqlboot init
+SQLBOOT_ORACLE_IMAGE='gvenzl/oracle-free:latest' npx sqlboot init
+```
+
+Or use legacy Oracle 21c XE:
+
+```sh
+SQLBOOT_ORACLE_IMAGE='gvenzl/oracle-xe:21-slim' npx sqlboot init
 ```
 
 Launch SQL*Plus later:
@@ -193,28 +203,28 @@ sqlboot start
 Check container:
 
 ```sh
-docker ps -a --filter name=oracle-xe
+docker ps -a --filter name=oracle-free
 ```
 
 Check recent Oracle logs:
 
 ```sh
-docker logs --tail 120 oracle-xe
+docker logs --tail 120 oracle-free
 ```
 
 Restart container:
 
 ```sh
-docker restart oracle-xe
+docker restart oracle-free
 ```
 
 Reset existing Oracle password:
 
 ```sh
-docker exec oracle-xe resetPassword new-password
+docker exec oracle-free resetPassword new-password
 ```
 
-If `sqlboot` waits too long for Oracle XE:
+If `sqlboot` waits too long for Oracle Database:
 
 - confirm container still running
 - confirm Docker has enough memory
